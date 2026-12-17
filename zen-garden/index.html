@@ -102,6 +102,10 @@
       outline-offset: 3px;
     }
     button:active { transform: translateY(1px); }
+    @media (max-width: 420px) {
+      button { padding: 12px 14px; font-size: 15px; }
+      .bar { gap: 8px; }
+    }
     @media (prefers-reduced-motion: reduce) {
       .hint { transition: none; }
       button:active { transform: none; }
@@ -110,13 +114,14 @@
 </head>
 <body>
   <h1 class="sr">Zen Garden</h1>
-  <p class="sr">A quiet rock garden. Drag a finger or pointer through the sand to rake it. Smooth sand gently clears the grooves, and Restore brings them back. Sounds stay off until you tap Play sounds. You can mute them at any time.</p>
+  <p class="sr">A quiet rock garden. Drag a finger or pointer through the sand to rake it. Smooth sand gently clears the grooves, and Restore brings them back. Watch lets the garden rake itself slowly, smooth the sand, and start again until you tap Stop or rake by hand. Sounds stay off until you tap Play sounds. You can mute them at any time.</p>
   <p class="sr" id="status" aria-live="polite"></p>
   <canvas id="sand" width="2" height="2" aria-label="Sand. Drag to rake a pattern into it."></canvas>
   <canvas id="overlay" width="2" height="2" aria-hidden="true"></canvas>
   <p class="hint" id="hint">Drag to rake the sand</p>
   <div class="bar">
     <button type="button" id="sound" aria-pressed="false">Play sounds</button>
+    <button type="button" id="watch" aria-pressed="false">Watch</button>
     <button type="button" id="smooth" data-mode="smooth">Smooth sand</button>
   </div>
   <script type="module" src="garden.js"></script>
