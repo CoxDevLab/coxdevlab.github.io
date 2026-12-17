@@ -69,9 +69,8 @@ const trail = {
   smY: 0,
   ready: false,
   touch: false,
-  hist: [],
-  cx: 0,
-  cy: 0,
+  pts: [],
+  span: 0,
   carved: false,
   haveHeading: false,
 };
@@ -237,7 +236,9 @@ function carveSegment(x0, y0, x1, y1, capStart, capEnd) {
   const fullUntil = (n + 0.02) * spacing;
   const outer = (n + 1.2) * spacing;
   const cap = spacing * 1.25;
-  const step = 0.75;
+  // Half a pixel so neighboring stamps overlap. A wider step leaves a
+  // hairline gap between cross-sections, which reads as a crack across the ridges.
+  const step = 0.5;
 
   const stamps = [];
   if (capStart) {
@@ -971,35 +972,55 @@ function resetTrail(x, y, touch) {
   trail.smY = y;
   trail.ready = true;
   trail.touch = touch;
-  trail.hist = [{ x, y }];
-  trail.cx = x;
-  trail.cy = y;
+  trail.pts = [{ x, y }];
+  trail.span = 0;
   trail.carved = false;
   trail.haveHeading = false;
 }
 
-function noteHist(x, y) {
-  const h = trail.hist;
-  const last = h[h.length - 1];
-  if (!last || Math.hypot(x - last.x, y - last.y) >= 1.2 * metrics.scale) {
-    h.push({ x, y });
-    if (h.length > 90) h.shift();
+function crPoint(p0, p1, p2, p3, t) {
+  const t2 = t * t;
+  const t3 = t2 * t;
+  return {
+    x: 0.5 * ((2 * p1.x) + (-p0.x + p2.x) * t + (2 * p0.x - 5 * p1.x + 4 * p2.x - p3.x) * t2 + (-p0.x + 3 * p1.x - 3 * p2.x + p3.x) * t3),
+    y: 0.5 * ((2 * p1.y) + (-p0.y + p2.y) * t + (2 * p0.y - 5 * p1.y + 4 * p2.y - p3.y) * t2 + (-p0.y + 3 * p1.y - 3 * p2.y + p3.y) * t3),
+  };
+}
+
+// Sample the curve densely. A single straight stamp at one heading leaves a
+// seam wherever the next stamp turns: the outer ridges jump sideways and the
+// overwrite cuts a crack across them.
+function carveCurve(p0, p1, p2, p3, capStart, capEnd) {
+  const rough = Math.hypot(p2.x - p1.x, p2.y - p1.y);
+  if (rough < 0.3) return;
+  const steps = Math.max(1, Math.ceil(rough / 0.65));
+  let prev = crPoint(p0, p1, p2, p3, 0);
+  for (let s = 1; s <= steps; s++) {
+    const p = crPoint(p0, p1, p2, p3, s / steps);
+    carveSegment(prev.x, prev.y, p.x, p.y, capStart && s === 1, capEnd && s === steps);
+    prev = p;
   }
 }
 
-// Heading comes from a short stretch of the smoothed path, not from the last
-// pixel of finger noise. A twitch of a couple of pixels cannot spin the rake.
-function measureHeading() {
-  const h = trail.hist;
-  if (h.length < 2) return null;
-  const tip = h[h.length - 1];
-  const need = (trail.touch ? 14 : 8) * metrics.scale;
-  for (let i = h.length - 2; i >= 0; i--) {
-    if (Math.hypot(tip.x - h[i].x, tip.y - h[i].y) >= need) {
-      return Math.atan2(tip.y - h[i].y, tip.x - h[i].x);
+function carveSpans(flush) {
+  const pts = trail.pts;
+  const last = flush ? pts.length - 2 : pts.length - 3;
+  while (trail.span <= last) {
+    const i = trail.span;
+    const p0 = pts[Math.max(0, i - 1)];
+    const p1 = pts[i];
+    const p2 = pts[i + 1];
+    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    carveCurve(p0, p1, p2, p3, i === 0 && !trail.carved, flush && i === pts.length - 2);
+    trail.carved = true;
+    trail.span = i + 1;
+    const ang = Math.atan2(p2.y - p1.y, p2.x - p1.x);
+    pen.angle = ang;
+    if (!trail.haveHeading) {
+      rake.angle = ang;
+      trail.haveHeading = true;
     }
   }
-  return null;
 }
 
 function ingest(x, y) {
@@ -1009,37 +1030,42 @@ function ingest(x, y) {
   }
   const jump = Math.hypot(x - trail.smX, y - trail.smY);
   if (jump > 160 * metrics.scale) return;
-  const alpha = trail.touch ? 0.34 : 0.6;
+  const alpha = trail.touch ? 0.3 : 0.58;
   trail.smX += (x - trail.smX) * alpha;
   trail.smY += (y - trail.smY) * alpha;
-  noteHist(trail.smX, trail.smY);
   rake.x = trail.smX;
   rake.y = trail.smY;
 
-  const measured = measureHeading();
-  if (measured == null) return;
-  if (!trail.haveHeading) {
-    pen.angle = measured;
-    rake.angle = measured;
-    trail.haveHeading = true;
-  } else {
-    pen.angle = lerpAngle(pen.angle, measured, trail.touch ? 0.34 : 0.55);
-  }
-
-  const minD = (trail.touch ? 2.8 : 2.0) * metrics.scale;
-  const ux = Math.cos(pen.angle);
-  const uy = Math.sin(pen.angle);
+  // Points sit on the smoothed finger path. The curve through them bends
+  // with the finger, instead of running straight along one frozen heading.
+  const minD = (trail.touch ? 2.4 : 1.8) * metrics.scale;
   let guard = 0;
-  while (guard++ < 24) {
-    const along = (trail.smX - trail.cx) * ux + (trail.smY - trail.cy) * uy;
-    if (along < minD) break;
-    const nx = trail.cx + ux * minD;
-    const ny = trail.cy + uy * minD;
-    carveSegment(trail.cx, trail.cy, nx, ny, !trail.carved, false);
-    trail.cx = nx;
-    trail.cy = ny;
-    trail.carved = true;
+  while (guard++ < 32) {
+    const pts = trail.pts;
+    const last = pts[pts.length - 1];
+    const dx = trail.smX - last.x;
+    const dy = trail.smY - last.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist < minD) break;
+    let wx = dx / dist;
+    let wy = dy / dist;
+    if (pts.length >= 2) {
+      const prev = pts[pts.length - 2];
+      const hx = last.x - prev.x;
+      const hy = last.y - prev.y;
+      const hl = Math.hypot(hx, hy) || 1;
+      // Keep most of the previous direction so a pixel of finger noise
+      // cannot kink the path. A real curve still turns, a little behind the finger.
+      const turn = trail.touch ? 0.28 : 0.45;
+      wx = (hx / hl) * (1 - turn) + wx * turn;
+      wy = (hy / hl) * (1 - turn) + wy * turn;
+      const wl = Math.hypot(wx, wy) || 1;
+      wx /= wl;
+      wy /= wl;
+    }
+    pts.push({ x: last.x + wx * minD, y: last.y + wy * minD });
   }
+  carveSpans(false);
 
   const now = performance.now();
   const dt = pen.lastT ? Math.max(8, now - pen.lastT) : 16;
@@ -1051,18 +1077,27 @@ function ingest(x, y) {
 }
 
 function finishStroke() {
-  if (!trail.ready || !trail.haveHeading) {
+  if (!trail.ready) {
     trail.ready = false;
     return;
   }
-  const ux = Math.cos(pen.angle);
-  const uy = Math.sin(pen.angle);
-  const along = (trail.smX - trail.cx) * ux + (trail.smY - trail.cy) * uy;
-  if (along > 1.1 * metrics.scale) {
-    carveSegment(trail.cx, trail.cy, trail.cx + ux * along, trail.cy + uy * along, !trail.carved, true);
-  } else if (trail.carved) {
-    carveSegment(trail.cx, trail.cy, trail.cx + ux * 0.8, trail.cy + uy * 0.8, false, true);
+  const pts = trail.pts;
+  const last = pts[pts.length - 1];
+  const dx = trail.smX - last.x;
+  const dy = trail.smY - last.y;
+  if (pts.length >= 2) {
+    const prev = pts[pts.length - 2];
+    const hx = last.x - prev.x;
+    const hy = last.y - prev.y;
+    const hl = Math.hypot(hx, hy) || 1;
+    const along = (dx * hx + dy * hy) / hl;
+    if (along > 0.8 * metrics.scale) {
+      pts.push({ x: last.x + (hx / hl) * along, y: last.y + (hy / hl) * along });
+    }
+  } else if (Math.hypot(dx, dy) > 0.8 * metrics.scale) {
+    pts.push({ x: trail.smX, y: trail.smY });
   }
+  carveSpans(true);
   trail.ready = false;
 }
 
