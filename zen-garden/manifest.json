@@ -1,0 +1,14 @@
+{
+  "name": "Zen Garden",
+  "short_name": "Zen Garden",
+  "description": "A quiet rock garden. Rake the sand and listen.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#d4cbbd",
+  "theme_color": "#d4cbbd",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-180.png", "sizes": "180x180", "type": "image/png", "purpose": "any" }
+  ]
+}
