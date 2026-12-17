@@ -17,6 +17,7 @@ const sand = document.getElementById("sand");
 const overlay = document.getElementById("overlay");
 const hint = document.getElementById("hint");
 const soundBtn = document.getElementById("sound");
+const watchBtn = document.getElementById("watch");
 const smoothBtn = document.getElementById("smooth");
 const status = document.getElementById("status");
 const octx = overlay.getContext("2d");
@@ -56,8 +57,37 @@ const pen = {
   angle: -0.2,
   down: false,
   lastT: 0,
+  touch: false,
 };
 const rake = { x: 0, y: 0, angle: -0.2, alpha: 0, target: 0 };
+
+// A finger's raw samples wobble by a few pixels. Orienting the rake from each
+// tiny delta turns that wobble into broken, stair-stepped grooves. This trail
+// keeps a smoothed path and a heading taken from a short stretch of it.
+const trail = {
+  smX: 0,
+  smY: 0,
+  ready: false,
+  touch: false,
+  hist: [],
+  cx: 0,
+  cy: 0,
+  carved: false,
+  haveHeading: false,
+};
+
+const auto = {
+  on: false,
+  phase: "idle",
+  strokes: [],
+  stroke: 0,
+  i: 0,
+  u: 0,
+  wait: 0,
+  x: 0,
+  y: 0,
+  primed: false,
+};
 
 let running = false;
 let lastFrame = 0;
@@ -807,6 +837,7 @@ function metricsFor() {
 }
 
 function rebuild(keepPattern) {
+  if (keepPattern && auto.on) stopAuto("resize");
   const prevW = W;
   const prevH = H;
   const prevBase = base;
@@ -865,14 +896,18 @@ function frame(now) {
   const dt = lastFrame ? Math.min(0.05, (now - lastFrame) / 1000) : 0.016;
   lastFrame = now;
   stepAnim(dt);
+  stepAuto(dt);
+  if (pen.down && trail.haveHeading) {
+    const k = 1 - Math.exp(-dt * 18);
+    rake.angle = lerpAngle(rake.angle, pen.angle, k);
+  }
   const follow = 1 - Math.exp(-dt * 12);
   rake.alpha += (rake.target - rake.alpha) * follow;
   if (Math.abs(rake.alpha - rake.target) < 0.01) rake.alpha = rake.target;
   drawSand();
   drawOverlay();
-  if (anim || pen.down || Math.abs(rake.alpha - rake.target) > 0.01 || rake.alpha > 0.02) {
-    requestDraw();
-  }
+  const rakeMoving = Math.abs(rake.alpha - rake.target) > 0.01 || rake.alpha > 0.02;
+  if (anim || auto.on || pen.down || rakeMoving) requestDraw();
 }
 
 function stepAnim(dt) {
@@ -890,7 +925,14 @@ function stepAnim(dt) {
   if (t >= 1) {
     const mode = anim.mode;
     anim = null;
-    if (mode === "smooth") status.textContent = "The sand is smooth again.";
+    if (mode === "auto-smooth") {
+      if (auto.on) {
+        auto.phase = "rest";
+        auto.wait = reduceMotion ? 0.45 : 1.6;
+        rake.target = 0;
+        sound.setRaking(0);
+      }
+    } else if (mode === "smooth") status.textContent = "The sand is smooth again.";
     else status.textContent = "Grooves restored.";
   }
 }
@@ -901,6 +943,7 @@ function cancelAnim() {
 }
 
 function beginUserStroke() {
+  if (auto.on) stopAuto("hand");
   cancelAnim();
   if (undo) {
     undo = null;
@@ -923,78 +966,306 @@ function pointerPos(e) {
   return { x, y };
 }
 
-function movePen(x, y, stamp) {
-  rake.x = x;
-  rake.y = y;
-  const dx = x - pen.x;
-  const dy = y - pen.y;
-  const dist = Math.hypot(dx, dy);
-  if (!stamp || dist < 0.45) return;
-  const angle = Math.atan2(dy, dx);
-  pen.angle = pen.lastT === 0 ? angle : lerpAngle(pen.angle, angle, 0.45);
-  rake.angle = pen.angle;
+function resetTrail(x, y, touch) {
+  trail.smX = x;
+  trail.smY = y;
+  trail.ready = true;
+  trail.touch = touch;
+  trail.hist = [{ x, y }];
+  trail.cx = x;
+  trail.cy = y;
+  trail.carved = false;
+  trail.haveHeading = false;
+}
+
+function noteHist(x, y) {
+  const h = trail.hist;
+  const last = h[h.length - 1];
+  if (!last || Math.hypot(x - last.x, y - last.y) >= 1.2 * metrics.scale) {
+    h.push({ x, y });
+    if (h.length > 90) h.shift();
+  }
+}
+
+// Heading comes from a short stretch of the smoothed path, not from the last
+// pixel of finger noise. A twitch of a couple of pixels cannot spin the rake.
+function measureHeading() {
+  const h = trail.hist;
+  if (h.length < 2) return null;
+  const tip = h[h.length - 1];
+  const need = (trail.touch ? 14 : 8) * metrics.scale;
+  for (let i = h.length - 2; i >= 0; i--) {
+    if (Math.hypot(tip.x - h[i].x, tip.y - h[i].y) >= need) {
+      return Math.atan2(tip.y - h[i].y, tip.x - h[i].x);
+    }
+  }
+  return null;
+}
+
+function ingest(x, y) {
+  if (!trail.ready) {
+    resetTrail(x, y, trail.touch);
+    return;
+  }
+  const jump = Math.hypot(x - trail.smX, y - trail.smY);
+  if (jump > 160 * metrics.scale) return;
+  const alpha = trail.touch ? 0.34 : 0.6;
+  trail.smX += (x - trail.smX) * alpha;
+  trail.smY += (y - trail.smY) * alpha;
+  noteHist(trail.smX, trail.smY);
+  rake.x = trail.smX;
+  rake.y = trail.smY;
+
+  const measured = measureHeading();
+  if (measured == null) return;
+  if (!trail.haveHeading) {
+    pen.angle = measured;
+    rake.angle = measured;
+    trail.haveHeading = true;
+  } else {
+    pen.angle = lerpAngle(pen.angle, measured, trail.touch ? 0.34 : 0.55);
+  }
+
+  const minD = (trail.touch ? 2.8 : 2.0) * metrics.scale;
+  const ux = Math.cos(pen.angle);
+  const uy = Math.sin(pen.angle);
+  let guard = 0;
+  while (guard++ < 24) {
+    const along = (trail.smX - trail.cx) * ux + (trail.smY - trail.cy) * uy;
+    if (along < minD) break;
+    const nx = trail.cx + ux * minD;
+    const ny = trail.cy + uy * minD;
+    carveSegment(trail.cx, trail.cy, nx, ny, !trail.carved, false);
+    trail.cx = nx;
+    trail.cy = ny;
+    trail.carved = true;
+  }
+
   const now = performance.now();
   const dt = pen.lastT ? Math.max(8, now - pen.lastT) : 16;
-  sound.setRaking(Math.min(1, dist / metrics.scale / (dt / 1000) / 650));
+  const moved = Math.hypot(trail.smX - pen.x, trail.smY - pen.y);
+  sound.setRaking(Math.min(1, moved / metrics.scale / (dt / 1000) / 520));
   pen.lastT = now;
-  carveSegment(pen.x, pen.y, x, y, false, false);
-  pen.x = x;
-  pen.y = y;
+  pen.x = trail.smX;
+  pen.y = trail.smY;
+}
+
+function finishStroke() {
+  if (!trail.ready || !trail.haveHeading) {
+    trail.ready = false;
+    return;
+  }
+  const ux = Math.cos(pen.angle);
+  const uy = Math.sin(pen.angle);
+  const along = (trail.smX - trail.cx) * ux + (trail.smY - trail.cy) * uy;
+  if (along > 1.1 * metrics.scale) {
+    carveSegment(trail.cx, trail.cy, trail.cx + ux * along, trail.cy + uy * along, !trail.carved, true);
+  } else if (trail.carved) {
+    carveSegment(trail.cx, trail.cy, trail.cx + ux * 0.8, trail.cy + uy * 0.8, false, true);
+  }
+  trail.ready = false;
+}
+
+function ellipseStroke(cx, cy, rx, ry) {
+  const circ = Math.PI * (3 * (rx + ry) - Math.sqrt((3 * rx + ry) * (rx + 3 * ry)));
+  const n = Math.max(36, Math.ceil(circ / 4));
+  const pts = new Array(n + 1);
+  for (let i = 0; i <= n; i++) {
+    const a = -Math.PI / 2 + (i / n) * Math.PI * 2;
+    pts[i] = { x: cx + Math.cos(a) * rx, y: cy + Math.sin(a) * ry };
+  }
+  return pts;
+}
+
+function buildWatchStrokes() {
+  const scale = metrics.scale;
+  const left = 28 * scale;
+  const right = W - 28 * scale;
+  const top = 58 * scale;
+  const bottom = H - 86 * scale;
+  const cx = (left + right) / 2;
+  const cy = (top + bottom) / 2;
+  let rx = Math.max(24, (right - left) / 2);
+  let ry = Math.max(24, (bottom - top) / 2);
+  if (ry < 40) {
+    rx = Math.min(W, H) * 0.28;
+    ry = rx * 1.15;
+  }
+  return [ellipseStroke(cx, cy, rx, ry), ellipseStroke(cx, cy, rx * 0.7, ry * 0.7)];
+}
+
+function resetSmoothButton() {
+  undo = null;
+  smoothBtn.dataset.mode = "smooth";
+  smoothBtn.textContent = "Smooth sand";
+}
+
+function stopAuto(reason) {
+  if (!auto.on && auto.phase === "idle") return;
+  auto.on = false;
+  auto.phase = "idle";
+  if (anim && anim.mode === "auto-smooth") cancelAnim();
+  watchBtn.textContent = "Watch";
+  watchBtn.setAttribute("aria-pressed", "false");
+  if (!pen.down) {
+    rake.target = 0;
+    sound.setRaking(0);
+  }
+  if (reason !== "hand") resetSmoothButton();
+}
+
+function beginAutoStroke() {
+  const pts = auto.strokes[auto.stroke];
+  auto.i = 0;
+  auto.u = 0;
+  auto.phase = "rake";
+  auto.primed = false;
+  const a = pts[0];
+  const b = pts[Math.min(1, pts.length - 1)];
+  pen.angle = Math.atan2(b.y - a.y, b.x - a.x);
+  rake.angle = pen.angle;
+  rake.x = a.x;
+  rake.y = a.y;
+  auto.x = a.x;
+  auto.y = a.y;
+  rake.target = 0.92;
+}
+
+function beginAutoSmooth() {
+  auto.phase = "smooth";
+  rake.target = 0;
+  sound.setRaking(0);
+  anim = {
+    from: new Float32Array(groove),
+    to: null,
+    dur: reduceMotion ? 1.15 : 4.8,
+    t: 0,
+    mode: "auto-smooth",
+  };
+}
+
+function startWatch() {
+  if (pen.down) return;
+  cancelAnim();
+  resetSmoothButton();
+  auto.on = true;
+  auto.strokes = buildWatchStrokes();
+  auto.stroke = 0;
+  beginAutoStroke();
+  watchBtn.textContent = "Stop";
+  watchBtn.setAttribute("aria-pressed", "true");
+  hint.classList.add("hide");
+  status.textContent = "Watching the garden. It rakes slowly, smooths the sand, then starts again. Touch the sand to stop.";
   requestDraw();
+}
+
+function stepAuto(dt) {
+  if (!auto.on) return;
+  if (auto.phase === "lift" || auto.phase === "rest") {
+    auto.wait -= dt;
+    if (auto.wait > 0) return;
+    if (auto.phase === "rest") {
+      auto.strokes = buildWatchStrokes();
+      auto.stroke = 0;
+    }
+    beginAutoStroke();
+    return;
+  }
+  if (auto.phase !== "rake") return;
+
+  const pts = auto.strokes[auto.stroke];
+  const speed = (reduceMotion ? 120 : 64) * metrics.scale;
+  let budget = speed * dt;
+  while (budget > 0 && auto.i < pts.length - 1) {
+    const a = pts[auto.i];
+    const b = pts[auto.i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len = Math.hypot(dx, dy) || 0.0001;
+    const remain = len - auto.u;
+    const step = Math.min(remain, budget);
+    const t1 = (auto.u + step) / len;
+    const x1 = a.x + dx * t1;
+    const y1 = a.y + dy * t1;
+    carveSegment(auto.x, auto.y, x1, y1, !auto.primed, false);
+    auto.primed = true;
+    auto.x = x1;
+    auto.y = y1;
+    auto.u += step;
+    budget -= step;
+    rake.x = x1;
+    rake.y = y1;
+    pen.angle = Math.atan2(dy, dx);
+    rake.angle = pen.angle;
+    if (auto.u >= len - 0.001) {
+      auto.i += 1;
+      auto.u = 0;
+    }
+  }
+  sound.setRaking(0.42);
+  if (auto.i >= pts.length - 1) {
+    auto.stroke += 1;
+    if (auto.stroke >= auto.strokes.length) beginAutoSmooth();
+    else {
+      auto.phase = "lift";
+      auto.wait = reduceMotion ? 0.3 : 0.9;
+      rake.target = 0;
+      sound.setRaking(0);
+    }
+  }
 }
 
 sand.addEventListener("pointerdown", (e) => {
   if (e.button !== 0 || pen.id !== null) return;
   e.preventDefault();
-  sand.setPointerCapture(e.pointerId);
+  try { sand.setPointerCapture(e.pointerId); } catch (err) { /* synthetic or already released */ }
   sound.resume();
   const p = pointerPos(e);
   beginUserStroke();
   pen.id = e.pointerId;
   pen.down = true;
+  pen.touch = e.pointerType === "touch" || e.pointerType === "pen";
   pen.x = p.x;
   pen.y = p.y;
   pen.lastT = performance.now();
+  resetTrail(p.x, p.y, pen.touch);
   rake.x = p.x;
   rake.y = p.y;
   rake.target = 0.95;
-  const tx = Math.cos(pen.angle);
-  const ty = Math.sin(pen.angle);
-  const d = Math.max(1.4, metrics.spacing * 0.18);
-  carveSegment(p.x - tx * d, p.y - ty * d, p.x + tx * d, p.y + ty * d, true, true);
   requestDraw();
 }, { passive: false });
 
 sand.addEventListener("pointermove", (e) => {
   if (pen.down) e.preventDefault();
   if (pen.id !== null && e.pointerId !== pen.id) return;
-  const events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+  const coalesced = e.pointerType === "mouse" && e.getCoalescedEvents ? e.getCoalescedEvents() : null;
   if (!pen.down) {
-    if (e.pointerType !== "mouse") return;
+    if (e.pointerType !== "mouse" || auto.on) return;
     const p = pointerPos(e);
     const dx = p.x - rake.x;
     const dy = p.y - rake.y;
-    if (dx * dx + dy * dy > 4) rake.angle = lerpAngle(rake.angle, Math.atan2(dy, dx), 0.35);
-    pen.angle = rake.angle;
+    if (dx * dx + dy * dy > 4) {
+      pen.angle = Math.atan2(dy, dx);
+      rake.angle = pen.angle;
+    }
     rake.x = p.x;
     rake.y = p.y;
     rake.target = 0.55;
     requestDraw();
     return;
   }
-  for (let i = 0; i < events.length; i++) {
-    const p = pointerPos(events[i]);
-    movePen(p.x, p.y, true);
+  if (coalesced) {
+    for (let i = 0; i < coalesced.length; i++) ingest(pointerPos(coalesced[i]).x, pointerPos(coalesced[i]).y);
+  } else {
+    const p = pointerPos(e);
+    ingest(p.x, p.y);
   }
+  requestDraw();
 }, { passive: false });
 
 function endPen(e) {
   if (pen.id === null || (e && e.pointerId !== pen.id)) return;
-  if (pen.down) {
-    const tx = Math.cos(rake.angle);
-    const ty = Math.sin(rake.angle);
-    carveSegment(pen.x, pen.y, pen.x + tx * 0.8, pen.y + ty * 0.8, false, true);
-  }
+  if (pen.down) finishStroke();
   pen.id = null;
   pen.down = false;
   pen.lastT = 0;
@@ -1035,8 +1306,19 @@ soundBtn.addEventListener("click", () => {
   status.textContent = on ? "Sounds on." : "Sounds off.";
 });
 
+watchBtn.addEventListener("click", () => {
+  if (auto.on) {
+    stopAuto("button");
+    status.textContent = "Stopped.";
+    requestDraw();
+    return;
+  }
+  startWatch();
+});
+
 smoothBtn.addEventListener("click", () => {
   sound.resume();
+  if (auto.on) stopAuto("button");
   if (smoothBtn.dataset.mode === "restore" && undo) {
     cancelAnim();
     anim = {
